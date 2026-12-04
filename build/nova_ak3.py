@@ -51,7 +51,7 @@ def archive(repo, sha, destination):
     return digest
 
 
-def apply_patch(url, filename, *, exclude=()):
+def apply_patch(url, filename, *, exclude=(), git_patch=False):
     target = DOWNLOADS / filename
     fetch(url, target)
     text = target.read_text()
@@ -60,7 +60,13 @@ def apply_patch(url, filename, *, exclude=()):
         text = "".join(part for part in pieces if not any(
             part.startswith(f"diff --git a/{path} b/{path}") for path in exclude))
         target.write_text(text)
-    run("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", target, cwd=COMMON)
+    if git_patch:
+        # LZ4 contains renames and a Git binary patch; GNU patch loses those.
+        prefix = "--directory=" + COMMON.relative_to(PROJECT).as_posix()
+        run("git", "apply", "--check", prefix, target, cwd=PROJECT)
+        run("git", "apply", prefix, target, cwd=PROJECT)
+    else:
+        run("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", target, cwd=COMMON)
 
 
 def replace_required(path, before, after, count=1):
@@ -80,6 +86,34 @@ def parse_config(path):
         elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
             result[line[2:-11]] = "n"
     return result
+
+
+def adapt_susfs_for_nova(patch):
+    # Match Nova's real hook declarations rather than the BakaSU donor.
+    patch = patch.replace("extern struct static_key_true ksu_su_compat_enabled;",
+                          "extern bool ksu_su_compat_enabled;")
+    patch = patch.replace("static_branch_likely(&ksu_su_compat_enabled)",
+                          "likely(READ_ONCE(ksu_su_compat_enabled))")
+    patch = patch.replace("extern __attribute__((cold)) void ksu_handle_sys_read(unsigned int fd);",
+                          "extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);")
+    patch = patch.replace("ksu_handle_sys_read(fd);", "ksu_handle_sys_read(fd, &buf, &count);")
+    # 6.1.157 keeps the Oplus PGO entry here; register susfs.o separately.
+    patch = "".join(part for part in re.split(r"(?=^diff --git )", patch, flags=re.M)
+                    if not part.startswith("diff --git a/fs/Makefile b/fs/Makefile"))
+    old_include = ("@@ -97,6 +97,10 @@\n #include <linux/resctrl.h>\n"
+                   " #include <linux/cn_proc.h>\n #include <linux/cpufreq_times.h>\n")
+    new_include = old_include.replace("-97,6 +97,10", "-97,7 +97,11")
+    new_include += " #include <linux/dma-buf.h>\n"
+    old_smap = ("@@ -884,6 +922,13 @@ static int show_smap(struct seq_file *m, void *v)\n"
+                " \tstruct vm_area_struct *vma = v;\n \tstruct mem_size_stats mss;\n")
+    new_smap = old_smap.replace("-884,6 +922,13", "-884,10 +922,17")
+    new_smap += (" #if defined(CONFIG_CONT_PTE_HUGEPAGE) && defined(CONFIG_CONT_PTE_HUGEPAGE_DEBUG)\n"
+                 " \tchar buf[256];\n \tchar *p;\n #endif\n")
+    for before, after in ((old_include, new_include), (old_smap, new_smap)):
+        if patch.count(before) != 1:
+            raise RuntimeError("Unexpected pinned SUSFS context: " + before.splitlines()[0])
+        patch = patch.replace(before, after)
+    return patch
 
 
 def configure():
@@ -163,23 +197,14 @@ def prepare():
                          ("kernel_patches/include/linux", COMMON / "include/linux")):
         shutil.copytree(susfs / source, dest, dirs_exist_ok=True)
     patch_file = susfs / "kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
-    patch = patch_file.read_text()
-    # The OKI donor targets BakaSU. Match the actual Nova declarations and
-    # calling signatures, including the read hook's return type and arguments.
-    patch = patch.replace("extern struct static_key_true ksu_su_compat_enabled;",
-                          "extern bool ksu_su_compat_enabled;")
-    patch = patch.replace("static_branch_likely(&ksu_su_compat_enabled)",
-                          "likely(READ_ONCE(ksu_su_compat_enabled))")
-    patch = patch.replace("extern __attribute__((cold)) void ksu_handle_sys_read(unsigned int fd);",
-                          "extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);")
-    patch = patch.replace("ksu_handle_sys_read(fd);", "ksu_handle_sys_read(fd, &buf, &count);")
-    patch_file.write_text(patch)
+    patch_file.write_text(adapt_susfs_for_nova(patch_file.read_text()))
     run("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", patch_file, cwd=COMMON)
+    with (COMMON / "fs/Makefile").open("a") as stream:
+        stream.write("\nobj-$(CONFIG_KSU_SUSFS) += susfs.o\n")
 
     patch_base = ("https://raw.githubusercontent.com/" + PINS["feature_repo"]["repo"] +
                   "/" + PINS["feature_repo"]["sha"] + "/")
-    fetch(patch_base + "zram_patch/lz4armv8.S", COMMON / "lib/lz4armv8.S")
-    apply_patch(patch_base + "zram_patch/001-lz4.patch", "lz4.patch")
+    apply_patch(patch_base + "zram_patch/001-lz4.patch", "lz4.patch", git_patch=True)
     apply_patch(patch_base + "zram_patch/002-zstd.patch", "zstd.patch")
     # Preserve the existing workflow's VINTF-facing IPv6 NAT compatibility.
     # The actual compiler configuration is retained in the receipt separately.
