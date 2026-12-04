@@ -1,0 +1,284 @@
+"""Pinned Nova AK3 build for the captured Ace 3 Pro stock interface."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import urllib.request
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+PROJECT = ROOT.parent
+WORK = PROJECT / "work"
+COMMON = WORK / "kernel_platform/common"
+DIST = PROJECT / "dist"
+RELEASE = "6.1.157-android14-11-o-g00d81d97d759"
+PINS = json.loads((ROOT / "sources.json").read_text())
+DOWNLOADS = WORK / "downloads"
+
+
+def run(*args, cwd=None, **kwargs):
+    print("+", " ".join(str(a) for a in args), flush=True)
+    return subprocess.run([str(a) for a in args], cwd=cwd, check=True, **kwargs)
+
+
+def fetch(url, target, expected=None):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    print("Download:", url, flush=True)
+    with urllib.request.urlopen(url, timeout=90) as response, target.open("wb") as stream:
+        shutil.copyfileobj(response, stream)
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    if expected and digest != expected:
+        raise RuntimeError(f"SHA-256 mismatch for {target.name}: {digest}")
+    return digest
+
+
+def archive(repo, sha, destination):
+    package = DOWNLOADS / (repo.replace("/", "_") + "-" + sha[:12] + ".tar.gz")
+    digest = fetch(f"https://codeload.github.com/{repo}/tar.gz/{sha}", package)
+    with tarfile.open(package, "r:gz") as bundle:
+        for member in bundle:
+            path = member.name.split("/", 1)
+            if len(path) == 1 or not path[1]:
+                continue
+            member.name = (destination / path[1]).relative_to(WORK).as_posix()
+            bundle.extract(member, WORK, filter="data")
+    return digest
+
+
+def apply_patch(url, filename, *, exclude=()):
+    target = DOWNLOADS / filename
+    fetch(url, target)
+    text = target.read_text()
+    if exclude:
+        pieces = re.split(r"(?=^diff --git )", text, flags=re.M)
+        text = "".join(part for part in pieces if not any(
+            part.startswith(f"diff --git a/{path} b/{path}") for path in exclude))
+        target.write_text(text)
+    run("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", target, cwd=COMMON)
+
+
+def replace_required(path, before, after, count=1):
+    text = path.read_text()
+    found = text.count(before)
+    if found != count:
+        raise RuntimeError(f"{path}: expected {count} matches for {before!r}, found {found}")
+    path.write_text(text.replace(before, after))
+
+
+def parse_config(path):
+    result = {}
+    for line in path.read_text().splitlines():
+        if line.startswith("CONFIG_") and "=" in line:
+            key, value = line.split("=", 1)
+            result[key] = value
+        elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
+            result[line[2:-11]] = "n"
+    return result
+
+
+def configure():
+    seed = ROOT / "reference/stock.config"
+    options = parse_config(seed)
+    values = {
+        "CONFIG_KSU": "y", "CONFIG_KSU_SUSFS": "y", "CONFIG_KPM": "n",
+        "CONFIG_KSU_FEATURE_ADBROOT": "n", "CONFIG_KSU_DEBUG": "n",
+        "CONFIG_MQ_IOSCHED_SSG": "y", "CONFIG_MQ_IOSCHED_SSG_CGROUP": "y",
+        "CONFIG_REKERNEL": "y", "CONFIG_BBG": "y", "CONFIG_BBG_BLOCK_BOOT": "n",
+        "CONFIG_BPF_STREAM_PARSER": "y", "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE": "y",
+        "CONFIG_NETFILTER_XT_SET": "y", "CONFIG_IP_SET": "y", "CONFIG_IP_SET_MAX": "65534",
+        "CONFIG_IP6_NF_NAT": "y", "CONFIG_IP6_NF_TARGET_MASQUERADE": "y",
+        "CONFIG_LOCALVERSION": '""', "CONFIG_LOCALVERSION_AUTO": "n",
+        "CONFIG_TCP_CONG_BBR": "n", "CONFIG_CRYPTO_LZ4KD": "n",
+        "CONFIG_MODULE_FORCE_LOAD": "n", "CONFIG_SECURITY_SELINUX": "y",
+        "CONFIG_MODVERSIONS": "y", "CONFIG_HEADERS_INSTALL": "y",
+    }
+    for name in ("BITMAP_IP BITMAP_IPMAC BITMAP_PORT HASH_IP HASH_IPMARK HASH_IPPORT "
+                 "HASH_IPPORTIP HASH_IPPORTNET HASH_IPMAC HASH_MAC HASH_NETPORTNET "
+                 "HASH_NET HASH_NETNET HASH_NETPORT HASH_NETIFACE LIST_SET").split():
+        values["CONFIG_IP_SET_" + name] = "y"
+    for match in re.finditer(r"^config (KSU_SUSFS\w*)$", (COMMON / "drivers/kernelsu/Kconfig").read_text(), re.M):
+        values["CONFIG_" + match[1]] = "y"
+    values["CONFIG_LSM"] = options["CONFIG_LSM"][:-1] + ',baseband_guard"'
+    output = COMMON / "out"
+    output.mkdir(exist_ok=True)
+    (output / ".config").write_text(seed.read_text() + "\n" + "\n".join(
+        f"# {key} is not set" if value == "n" else f"{key}={value}"
+        for key, value in values.items()) + "\n")
+    (DIST / "requested-config.json").write_text(json.dumps(values, indent=2) + "\n")
+
+
+def prepare():
+    WORK.mkdir(exist_ok=True)
+    DIST.mkdir(exist_ok=True)
+    receipt = {"kernel_release_requested": RELEASE, "source_pins": PINS,
+               "status": "preparing", "boot_tested": False}
+    (DIST / "build-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    # Populate Oplus link targets from the same public source release.
+    archive(PINS["vendor"]["repo"], PINS["vendor"]["sha"], WORK)
+    archive(PINS["common"]["repo"], PINS["common"]["sha"], COMMON)
+    original_version = ".".join(re.search(
+        rf"^{name}\s*=\s*(\d+)", (COMMON / "Makefile").read_text(), re.M)[1]
+        for name in ("VERSION", "PATCHLEVEL", "SUBLEVEL"))
+    if original_version != "6.1.157":
+        raise RuntimeError("Source version differs from 6.1.157: " + original_version)
+    nova = WORK / "kernel_platform/KernelSU"
+    archive(PINS["nova"]["repo"], PINS["nova"]["sha"], nova)
+    # Supply local Git provenance for Nova's upstream version reporting.
+    run("git", "init", "-q", nova)
+    run("git", "fetch", "--depth=1", "https://github.com/" + PINS["nova"]["repo"] + ".git",
+        PINS["nova"]["sha"], cwd=nova)
+    run("git", "reset", "--mixed", "FETCH_HEAD", cwd=nova)
+    (COMMON / "drivers/kernelsu").symlink_to("../../KernelSU/kernel")
+    with (COMMON / "drivers/Makefile").open("a") as stream:
+        stream.write("\nobj-$(CONFIG_KSU) += kernelsu/\n")
+    with (COMMON / "drivers/Kconfig").open("a") as stream:
+        stream.write('\nsource "drivers/kernelsu/Kconfig"\n')
+
+    patch_repo = "https://github.com/cctv18/android_kernel_common_oneplus_sm8650/commit/"
+    # Build SSG support without the upstream change that forces it as default.
+    apply_patch(patch_repo + PINS["ssg_commit"] + ".patch", "ssg.patch", exclude=("block/elevator.c",))
+    apply_patch(patch_repo + PINS["rekernel_commit"] + ".patch", "rekernel.patch")
+
+    susfs = WORK / "susfs"
+    archive(PINS["susfs"]["repo"], PINS["susfs"]["sha"], susfs)
+    for source, dest in (("kernel_patches/fs", COMMON / "fs"),
+                         ("kernel_patches/include/linux", COMMON / "include/linux")):
+        shutil.copytree(susfs / source, dest, dirs_exist_ok=True)
+    patch_file = susfs / "kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
+    patch = patch_file.read_text()
+    # The OKI donor targets BakaSU. Match the actual Nova declarations and
+    # calling signatures, including the read hook's return type and arguments.
+    patch = patch.replace("extern struct static_key_true ksu_su_compat_enabled;",
+                          "extern bool ksu_su_compat_enabled;")
+    patch = patch.replace("static_branch_likely(&ksu_su_compat_enabled)",
+                          "likely(READ_ONCE(ksu_su_compat_enabled))")
+    patch = patch.replace("extern __attribute__((cold)) void ksu_handle_sys_read(unsigned int fd);",
+                          "extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);")
+    patch = patch.replace("ksu_handle_sys_read(fd);", "ksu_handle_sys_read(fd, &buf, &count);")
+    patch_file.write_text(patch)
+    run("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", patch_file, cwd=COMMON)
+
+    patch_base = ("https://raw.githubusercontent.com/" + PINS["feature_repo"]["repo"] +
+                  "/" + PINS["feature_repo"]["sha"] + "/")
+    fetch(patch_base + "zram_patch/lz4armv8.S", COMMON / "lib/lz4armv8.S")
+    apply_patch(patch_base + "zram_patch/001-lz4.patch", "lz4.patch")
+    apply_patch(patch_base + "zram_patch/002-zstd.patch", "zstd.patch")
+    # Preserve the existing workflow's VINTF-facing IPv6 NAT compatibility.
+    # The actual compiler configuration is retained in the receipt separately.
+    apply_patch(patch_base + "other_patch/config.patch", "vintf-config-display.patch")
+
+    bbg = COMMON / "Baseband-guard"
+    archive(PINS["bbg"]["repo"], PINS["bbg"]["sha"], bbg)
+    (COMMON / "security/baseband-guard").symlink_to("../Baseband-guard")
+    with (COMMON / "security/Makefile").open("a") as stream:
+        stream.write("\nobj-$(CONFIG_BBG) += baseband-guard/\n")
+    with (COMMON / "security/Kconfig").open("a") as stream:
+        stream.write('\nsource "security/baseband-guard/Kconfig"\n')
+    # Only the requested suffix is preserved. The source Makefile is unchanged.
+    (COMMON / "scripts/setlocalversion").write_text(
+        "#!/bin/sh\nprintf '%s\\n' '-android14-11-o-g00d81d97d759'\n")
+    (COMMON / "scripts/setlocalversion").chmod(0o755)
+
+    compiler = WORK / "clang"
+    compiler.mkdir()
+    compiler_package = DOWNLOADS / "clang-r487747c.tar.gz"
+    receipt["compiler_archive_sha256"] = fetch(PINS["compiler_url"], compiler_package)
+    with tarfile.open(compiler_package, "r:gz") as bundle:
+        bundle.extractall(compiler, filter="data")
+    configure()
+    receipt["status"] = "prepared"
+    (DIST / "build-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+def make(*targets):
+    env = os.environ.copy()
+    env["PATH"] = str(WORK / "clang/bin") + os.pathsep + env["PATH"]
+    run("make", "-j" + str(os.cpu_count()), "O=out", "ARCH=arm64", "LLVM=1",
+        "LLVM_IAS=1", "CROSS_COMPILE=aarch64-linux-gnu-", *targets, cwd=COMMON, env=env)
+
+
+def compile_kernel():
+    run(WORK / "clang/bin/clang", "--version")
+    make("olddefconfig")
+    actual = parse_config(COMMON / "out/.config")
+    stock = parse_config(ROOT / "reference/stock.config")
+    requested = json.loads((DIST / "requested-config.json").read_text())
+    failures = {key: {"wanted": value, "actual": actual.get(key, "n")}
+                for key, value in requested.items()
+                if key not in ("CONFIG_HEADERS_INSTALL",) and actual.get(key, "n") != value}
+    critical = ["CONFIG_CFI_CLANG", "CONFIG_LTO_NONE", "CONFIG_ARM64_VA_BITS",
+                "CONFIG_ARM64_4K_PAGES", "CONFIG_MODVERSIONS", "CONFIG_MODULES",
+                "CONFIG_PREEMPT", "CONFIG_SECURITY_SELINUX", "CONFIG_ANDROID_VENDOR_HOOKS"]
+    critical += [key for key in stock if key.startswith("CONFIG_F2FS_")]
+    for key in critical:
+        if actual.get(key, "n") != stock.get(key, "n"):
+            failures[key] = {"stock": stock.get(key, "n"), "actual": actual.get(key, "n")}
+    (DIST / "config-verification.json").write_text(json.dumps({
+        "status": "failed" if failures else "passed", "failures": failures,
+        "changes": {key: {"stock": stock.get(key, "n"), "built": value}
+                    for key, value in actual.items() if value != stock.get(key, "n")}
+    }, indent=2) + "\n")
+    shutil.copy2(COMMON / "out/.config", DIST / "built.config")
+    if failures:
+        raise RuntimeError("Requested or stock-critical options were lost: " + json.dumps(failures))
+    make("headers_install")
+    make("Image")
+    release = (COMMON / "out/include/config/kernel.release").read_text().strip()
+    if release != RELEASE:
+        raise RuntimeError("Unexpected compiled kernel release: " + release)
+    symvers = COMMON / "out/vmlinux.symvers"
+    if not symvers.exists():
+        symvers = COMMON / "out/Module.symvers"
+    run(sys.executable, ROOT / "stock_abi.py", "verify",
+        "--reference", ROOT / "reference/stock-abi.json", "--symvers", symvers,
+        "--output", DIST / "abi-verification.json")
+    shutil.copy2(symvers, DIST / "kernel.symvers")
+
+
+def package():
+    image = COMMON / "out/arch/arm64/boot/Image"
+    for name, asset in PINS["kpn_assets"].items():
+        fetch(asset["url"], DOWNLOADS / name, asset["sha256"])
+    tool = DOWNLOADS / "kptools-linux"
+    tool.chmod(0o755)
+    patched = image.with_name("Image.kpn")
+    run(tool, "-p", "-i", image, "-k", DOWNLOADS / "kpimg-linux", "-o", patched)
+    if patched.stat().st_size <= image.stat().st_size:
+        raise RuntimeError("KPatch-Next image did not grow")
+    run(tool, "-l", "-i", patched)
+    ak3 = WORK / "AnyKernel3"
+    archive(PINS["ak3"]["repo"], PINS["ak3"]["sha"], ak3)
+    shutil.copy2(patched, ak3 / "Image")
+    shutil.copy2(DOWNLOADS / "kpn.zip", ak3 / "kpn.zip")
+    shutil.copy2(ROOT / "anykernel.sh", ak3 / "anykernel.sh")
+    receipt_path = DIST / "build-receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt.update(status="static_checks_passed", boot_tested=False,
+                   built_image_sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
+                   kpn_image_sha256=hashlib.sha256(patched.read_bytes()).hexdigest(),
+                   installation_requires="Pristine init_boot and a separately approved LKM-to-built-in transition")
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+    shutil.copy2(receipt_path, ak3 / "build-receipt.json")
+    filename = "AnyKernel3_SukiSU_Nova_" + RELEASE + "_candidate.zip"
+    path = DIST / filename
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for source in sorted(ak3.rglob("*")):
+            if source.is_file() and ".git" not in source.parts:
+                bundle.write(source, source.relative_to(ak3))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    (DIST / "SHA256SUMS.txt").write_text(digest + "  " + filename + "\n")
+    print(json.dumps({"artifact": filename, "sha256": digest, "boot_tested": False}))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=("prepare", "compile", "package"))
+    args = parser.parse_args()
+    {"prepare": prepare, "compile": compile_kernel, "package": package}[args.stage]()
+

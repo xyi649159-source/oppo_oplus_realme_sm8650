@@ -1,0 +1,62 @@
+name: Ace 3 Pro Nova 6.1.157 candidate
+on:
+  push:
+    branches: ["codex/ace3pro-nova-6.1.157"]
+    paths: ["build/**", ".github/workflows/ace3pro-nova-157.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ace3pro-nova-157
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore captured interface references
+        run: |
+          python3 - <<'PY'
+          import gzip
+          from pathlib import Path
+          for source in Path('build/reference').glob('*.gz'):
+              source.with_suffix('').write_bytes(gzip.decompress(source.read_bytes()))
+          PY
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev dwarves cpio zip unzip zstd
+      - name: Prepare pinned Nova and feature sources
+        run: |
+          set -o pipefail
+          mkdir -p dist
+          python3 build/nova_ak3.py prepare 2>&1 | tee dist/prepare.log
+      - name: Compile and verify actual options and stock module CRCs
+        run: |
+          set -o pipefail
+          python3 build/nova_ak3.py compile 2>&1 | tee dist/compile.log
+      - name: Patch KPatch-Next and create candidate AK3
+        run: |
+          set -o pipefail
+          python3 build/nova_ak3.py package 2>&1 | tee dist/package.log
+      - name: Preserve patch rejection evidence
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          root = Path("work/kernel_platform/common")
+          for source in root.rglob("*.rej"):
+              target = Path("dist/rejects") / source.relative_to(root)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(source, target)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ace3pro-nova-157-candidate-${{ github.run_number }}
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
+
