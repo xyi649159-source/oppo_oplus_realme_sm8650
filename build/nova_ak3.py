@@ -291,9 +291,9 @@ def compile_kernel():
     if failures:
         raise RuntimeError("Requested or stock-critical options were lost: " + json.dumps(failures))
     make("headers_install")
-    # Surface compression and Nova integration errors before compiling all
-    # unrelated stock drivers. Image reuses these same object files.
-    make("lib/lz4/lz4hc.o", "drivers/kernelsu/")
+    # Check the isolated compression fix first. Nova needs the SELinux headers
+    # generated through the complete Image build and its normal ordering.
+    make("lib/lz4/lz4hc.o")
     make("Image")
     release = (COMMON / "out/include/config/kernel.release").read_text().strip()
     if release != RELEASE:
