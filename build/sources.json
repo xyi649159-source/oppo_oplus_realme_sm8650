@@ -33,19 +33,11 @@
   "compiler_url": "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/425c8149f17c8d9914bf690b4d5abe45a13fb993/clang-r487747c.tar.gz",
   "ssg_commit": "a7a67b52a5140f00b7e75578ea0ebb46bd78b1ad",
   "rekernel_commit": "81bd0078c430d31208da001727ee51c3081b48a1",
-  "kpn_assets": {
-    "kptools-linux": {
-      "url": "https://github.com/KernelSU-Next/KPatch-Next/releases/download/0.13.5-2/kptools-linux",
-      "sha256": "cf1bbce43119ebf19eb1921ea5e0ed45fb5b143b19ab4b001eecc94b28b0fef7"
-    },
-    "kpimg-linux": {
-      "url": "https://github.com/KernelSU-Next/KPatch-Next/releases/download/0.13.5-2/kpimg-linux",
-      "sha256": "943ce69cb00ed7aaff988da9a3fdda89004ba813b2c30aa4a843c642542d4cde"
-    },
-    "kpn.zip": {
-      "url": "https://github.com/cctv18/KPatch-Next/releases/download/build-141/kpn.zip",
-      "sha256": "5ab7baab6035880ada81601a3ee87d3d9feb9ea11bd348096bfe6294f0ee5eac"
-    }
+  "kernelpatch": {
+    "repo": "SukiSU-Nova/SukiSU_KernelPatch_patch",
+    "sha": "1c5b608916357ac86a94cc736e235db1fac4a29d",
+    "bridge_abi": 2,
+    "note": "Build from the pinned official source; 0.14.0 release assets use ABI v1"
   }
 }
 

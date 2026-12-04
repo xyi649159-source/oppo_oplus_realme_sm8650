@@ -86,7 +86,8 @@ def configure():
     seed = ROOT / "reference/stock.config"
     options = parse_config(seed)
     values = {
-        "CONFIG_KSU": "y", "CONFIG_KSU_SUSFS": "y", "CONFIG_KPM": "n",
+        "CONFIG_KSU": "y", "CONFIG_KSU_SUSFS": "y", "CONFIG_KPM": "y",
+        "CONFIG_KALLSYMS": "y", "CONFIG_KALLSYMS_ALL": "y",
         "CONFIG_KSU_FEATURE_ADBROOT": "n", "CONFIG_KSU_DEBUG": "n",
         "CONFIG_MQ_IOSCHED_SSG": "y", "CONFIG_MQ_IOSCHED_SSG_CGROUP": "y",
         "CONFIG_REKERNEL": "y", "CONFIG_BBG": "y", "CONFIG_BBG_BLOCK_BOOT": "n",
@@ -143,7 +144,18 @@ def prepare():
     patch_repo = "https://github.com/cctv18/android_kernel_common_oneplus_sm8650/commit/"
     # Build SSG support without the upstream change that forces it as default.
     apply_patch(patch_repo + PINS["ssg_commit"] + ".patch", "ssg.patch", exclude=("block/elevator.c",))
-    apply_patch(patch_repo + PINS["rekernel_commit"] + ".patch", "rekernel.patch")
+    # Register explicitly: Nova already changed the driver's terminal context.
+    apply_patch(patch_repo + PINS["rekernel_commit"] + ".patch", "rekernel.patch",
+                exclude=("drivers/Kconfig", "drivers/Makefile"))
+    drivers_config = COMMON / "drivers/Kconfig"
+    driver_text = drivers_config.read_text()
+    marker = driver_text.rfind("\nendmenu")
+    if marker < 0 or 'source "drivers/rekernel/Kconfig"' in driver_text:
+        raise RuntimeError("Unexpected driver Kconfig registration context")
+    drivers_config.write_text(driver_text[:marker] +
+                              '\nsource "drivers/rekernel/Kconfig"\n' + driver_text[marker:])
+    with (COMMON / "drivers/Makefile").open("a") as stream:
+        stream.write("\nobj-$(CONFIG_REKERNEL) += rekernel/\n")
 
     susfs = WORK / "susfs"
     archive(PINS["susfs"]["repo"], PINS["susfs"]["sha"], susfs)
@@ -193,6 +205,7 @@ def prepare():
         bundle.extractall(compiler, filter="data")
     configure()
     receipt["status"] = "prepared"
+    receipt["kpm_implementation"] = "Nova built-in interface with matching KernelPatch ABI v2; no KPatch-Next"
     (DIST / "build-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
@@ -243,25 +256,41 @@ def compile_kernel():
 
 def package():
     image = COMMON / "out/arch/arm64/boot/Image"
-    for name, asset in PINS["kpn_assets"].items():
-        fetch(asset["url"], DOWNLOADS / name, asset["sha256"])
-    tool = DOWNLOADS / "kptools-linux"
-    tool.chmod(0o755)
-    patched = image.with_name("Image.kpn")
-    run(tool, "-p", "-i", image, "-k", DOWNLOADS / "kpimg-linux", "-o", patched)
+    kernelpatch = WORK / "KernelPatch"
+    archive(PINS["kernelpatch"]["repo"], PINS["kernelpatch"]["sha"], kernelpatch)
+    bridge_headers = [COMMON / "drivers/kernelsu/extension/kpm/bridge.h",
+                      kernelpatch / "kernel/patch/sukisu/supercall.h"]
+    bridge_constants = {}
+    for header in bridge_headers:
+        constants = dict(re.findall(r"^#define (SUKISU_KPM_(?:SUPERCALL_MAGIC[23]?|ABI_VERSION))\s+(\S+)",
+                                    header.read_text(), re.M))
+        if len(constants) != 4 or constants.get("SUKISU_KPM_ABI_VERSION") != "2":
+            raise RuntimeError("KPM requires complete ABI v2 framing constants: " + str(header))
+        if bridge_constants and constants != bridge_constants:
+            raise RuntimeError("Nova and KernelPatch bridge ABI mismatch")
+        bridge_constants = constants
+    run("aarch64-linux-gnu-gcc", "--version")
+    run("make", "-j" + str(os.cpu_count()), "TARGET_COMPILE=aarch64-linux-gnu-", "kpimg",
+        cwd=kernelpatch / "kernel")
+    run("make", "-j" + str(os.cpu_count()), cwd=kernelpatch / "tools")
+    tool = kernelpatch / "tools/kptools"
+    kpimg = kernelpatch / "kernel/kpimg"
+    patched = image.with_name("Image.nova-kpm")
+    run(tool, "-p", "-s", "123", "-i", image, "-k", kpimg, "-o", patched)
     if patched.stat().st_size <= image.stat().st_size:
-        raise RuntimeError("KPatch-Next image did not grow")
+        raise RuntimeError("Nova KPM patched image did not grow")
     run(tool, "-l", "-i", patched)
     ak3 = WORK / "AnyKernel3"
     archive(PINS["ak3"]["repo"], PINS["ak3"]["sha"], ak3)
     shutil.copy2(patched, ak3 / "Image")
-    shutil.copy2(DOWNLOADS / "kpn.zip", ak3 / "kpn.zip")
     shutil.copy2(ROOT / "anykernel.sh", ak3 / "anykernel.sh")
     receipt_path = DIST / "build-receipt.json"
     receipt = json.loads(receipt_path.read_text())
     receipt.update(status="static_checks_passed", boot_tested=False,
                    built_image_sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
-                   kpn_image_sha256=hashlib.sha256(patched.read_bytes()).hexdigest(),
+                   nova_kpm_image_sha256=hashlib.sha256(patched.read_bytes()).hexdigest(),
+                   kernelpatch_image_sha256=hashlib.sha256(kpimg.read_bytes()).hexdigest(),
+                   kpm_bridge_constants=bridge_constants,
                    installation_requires="Pristine init_boot and a separately approved LKM-to-built-in transition")
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
     shutil.copy2(receipt_path, ak3 / "build-receipt.json")

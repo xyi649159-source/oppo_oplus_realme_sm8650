@@ -18,6 +18,12 @@ NO_MAGISK_CHECK=1
 [ "$(getprop ro.product.model)" = "PJX110" ] || abort "Only OnePlus Ace 3 Pro PJX110 is supported."
 [ "$(getprop ro.build.display.id)" = "PJX110_16.0.5.1301(CN01)" ] || abort "System build differs from the captured reference."
 [ "$(uname -r)" = "6.1.157-android14-11-o-g00d81d97d759" ] || abort "Running kernel differs from the reference."
+slot_suffix=$(getprop ro.boot.slot_suffix)
+case "$slot_suffix" in _a|_b) ;; *) abort "Unknown active slot." ;; esac
+init_boot_path="/dev/block/by-name/init_boot$slot_suffix"
+[ -b "$init_boot_path" ] || abort "Active init_boot partition is unavailable."
+init_boot_hash=$(sha256sum "$init_boot_path" | cut -d ' ' -f 1)
+[ "$init_boot_hash" = "9c7dd512b01f27b2bcf3172dde12afb14544cbdff60345d1f845ed07e0941631" ] || abort "Restore the verified stock init_boot in the approved transition before installing a built-in kernel."
 if grep -Eq '^(ksu|kernelsu) ' /proc/modules; then
   abort "Existing LKM root detected. Complete the approved init_boot transition before installation."
 fi
@@ -31,5 +37,4 @@ if [ -f split_img/ramdisk.cpio ]; then
 else
   flash_boot
 fi
-/data/adb/ksud module install "$AKHOME/kpn.zip" || abort "KPatch-Next module installation failed."
 

@@ -26,7 +26,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev dwarves cpio zip unzip zstd
+          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev dwarves cpio zip unzip zstd gcc-aarch64-linux-gnu zlib1g-dev
       - name: Prepare pinned Nova and feature sources
         run: |
           set -o pipefail
@@ -36,7 +36,7 @@ jobs:
         run: |
           set -o pipefail
           python3 build/nova_ak3.py compile 2>&1 | tee dist/compile.log
-      - name: Patch KPatch-Next and create candidate AK3
+      - name: Build matching Nova KPM bridge and create candidate AK3
         run: |
           set -o pipefail
           python3 build/nova_ak3.py package 2>&1 | tee dist/package.log
