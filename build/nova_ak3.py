@@ -119,6 +119,17 @@ def adapt_susfs_for_nova(patch):
 def configure():
     seed = ROOT / "reference/stock.config"
     options = parse_config(seed)
+    # The captured config points to an OEM-private Bazel output. Recreate the
+    # export keep-list from observed module imports and the public GKI lists.
+    reference = json.loads((ROOT / "reference/stock-abi.json").read_text())
+    symbols = set(reference["required_crcs"]) | set(reference["stock_module_exports"])
+    for source in (COMMON / "android").glob("abi_gki_aarch64*"):
+        if source.is_file():
+            symbols.update(line.strip() for line in source.read_text().splitlines()
+                           if re.fullmatch(r"[A-Za-z_]\w*", line.strip()))
+    whitelist = COMMON / "stock-required-symbols.list"
+    whitelist.write_text("\n".join(sorted(symbols)) + "\n")
+    shutil.copy2(whitelist, DIST / whitelist.name)
     values = {
         "CONFIG_KSU": "y", "CONFIG_KSU_SUSFS": "y", "CONFIG_KPM": "y",
         "CONFIG_KALLSYMS": "y", "CONFIG_KALLSYMS_ALL": "y",
@@ -132,6 +143,7 @@ def configure():
         "CONFIG_TCP_CONG_BBR": "n", "CONFIG_CRYPTO_LZ4KD": "n",
         "CONFIG_MODULE_FORCE_LOAD": "n", "CONFIG_SECURITY_SELINUX": "y",
         "CONFIG_MODVERSIONS": "y", "CONFIG_HEADERS_INSTALL": "y",
+        "CONFIG_UNUSED_KSYMS_WHITELIST": '"stock-required-symbols.list"',
     }
     for name in ("BITMAP_IP BITMAP_IPMAC BITMAP_PORT HASH_IP HASH_IPMARK HASH_IPPORT "
                  "HASH_IPPORTIP HASH_IPPORTNET HASH_IPMAC HASH_MAC HASH_NETPORTNET "
