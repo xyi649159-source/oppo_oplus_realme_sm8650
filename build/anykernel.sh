@@ -11,6 +11,7 @@ supported.versions=16
 '; }
 BLOCK=boot
 IS_SLOT_DEVICE=auto
+SLOT_SELECT=active
 RAMDISK_COMPRESSION=auto
 PATCH_VBMETA_FLAG=0
 NO_MAGISK_CHECK=1
@@ -20,6 +21,11 @@ NO_MAGISK_CHECK=1
 [ "$(uname -r)" = "6.1.157-android14-11-o-g00d81d97d759" ] || abort "Running kernel differs from the reference."
 slot_suffix=$(getprop ro.boot.slot_suffix)
 case "$slot_suffix" in _a|_b) ;; *) abort "Unknown active slot." ;; esac
+[ "$SLOT" = "$slot_suffix" ] || abort "AK3 selected a different slot."
+boot_path="/dev/block/by-name/boot$slot_suffix"
+[ "$(readlink -f "$BLOCK")" = "$(readlink -f "$boot_path")" ] || abort "Unexpected target boot partition."
+boot_hash=$(sha256sum "$boot_path" | cut -d ' ' -f 1)
+[ "$boot_hash" = "10021666724f7865aa2caefd06f3b20bf7d5b61446870ca48e10bed3248d858f" ] || abort "Active boot differs from the verified stock image."
 init_boot_path="/dev/block/by-name/init_boot$slot_suffix"
 [ -b "$init_boot_path" ] || abort "Active init_boot partition is unavailable."
 init_boot_hash=$(sha256sum "$init_boot_path" | cut -d ' ' -f 1)
@@ -31,10 +37,5 @@ fi
 ui_print "Nova AK3 candidate: static checks only; no prior boot validation."
 ui_print "Target: boot on the active slot. SSG available; stock scheduler remains default."
 split_boot
-if [ -f split_img/ramdisk.cpio ]; then
-  unpack_ramdisk
-  write_boot
-else
-  flash_boot
-fi
+flash_boot
 

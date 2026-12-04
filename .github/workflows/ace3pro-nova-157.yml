@@ -31,6 +31,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p dist
+          sh -n build/anykernel.sh
           python3 build/nova_ak3.py prepare 2>&1 | tee dist/prepare.log
       - name: Compile and verify actual options and stock module CRCs
         run: |
@@ -40,7 +41,7 @@ jobs:
         run: |
           set -o pipefail
           python3 build/nova_ak3.py package 2>&1 | tee dist/package.log
-      - name: Preserve patch rejection evidence
+      - name: Preserve preparation and rejection evidence
         if: always()
         run: |
           python3 - <<'PY'
@@ -51,6 +52,12 @@ jobs:
               target = Path("dist/rejects") / source.relative_to(root)
               target.parent.mkdir(parents=True, exist_ok=True)
               shutil.copy2(source, target)
+          for name in ("fs/proc/base.c", "fs/proc/task_mmu.c", "fs/Makefile"):
+              source = root / name
+              if source.exists():
+                  target = Path("dist/source-review") / name
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(source, target)
           PY
       - uses: actions/upload-artifact@v4
         if: always()

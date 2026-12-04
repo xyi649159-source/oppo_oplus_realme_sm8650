@@ -198,7 +198,10 @@ def prepare():
         shutil.copytree(susfs / source, dest, dirs_exist_ok=True)
     patch_file = susfs / "kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"
     patch_file.write_text(adapt_susfs_for_nova(patch_file.read_text()))
-    run("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", patch_file, cwd=COMMON)
+    # Strict Git context matching supports unequal leading/trailing context.
+    prefix = "--directory=" + COMMON.relative_to(PROJECT).as_posix()
+    run("git", "apply", "--check", prefix, patch_file, cwd=PROJECT)
+    run("git", "apply", prefix, patch_file, cwd=PROJECT)
     with (COMMON / "fs/Makefile").open("a") as stream:
         stream.write("\nobj-$(CONFIG_KSU_SUSFS) += susfs.o\n")
 
@@ -323,8 +326,10 @@ def package():
     path = DIST / filename
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
         for source in sorted(ak3.rglob("*")):
-            if source.is_file() and ".git" not in source.parts:
-                bundle.write(source, source.relative_to(ak3))
+            relative = source.relative_to(ak3)
+            if source.is_file() and relative.parts[0] in (
+                    "META-INF", "tools", "Image", "anykernel.sh", "build-receipt.json", "LICENSE"):
+                bundle.write(source, relative)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     (DIST / "SHA256SUMS.txt").write_text(digest + "  " + filename + "\n")
     print(json.dumps({"artifact": filename, "sha256": digest, "boot_tested": False}))
