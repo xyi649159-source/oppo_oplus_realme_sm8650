@@ -30,9 +30,8 @@ init_boot_path="/dev/block/by-name/init_boot$slot_suffix"
 [ -b "$init_boot_path" ] || abort "Active init_boot partition is unavailable."
 init_boot_hash=$(sha256sum "$init_boot_path" | cut -d ' ' -f 1)
 [ "$init_boot_hash" = "9c7dd512b01f27b2bcf3172dde12afb14544cbdff60345d1f845ed07e0941631" ] || abort "Restore the verified stock init_boot in the approved transition before installing a built-in kernel."
-if grep -Eq '^(ksu|kernelsu) ' /proc/modules; then
-  abort "Existing LKM root detected. Complete the approved init_boot transition before installation."
-fi
+# The currently running LKM may keep root available during the transition.
+# The exact on-disk stock init_boot guard above prevents it loading next boot.
 [ -x /data/adb/ksud ] || abort "Nova userspace must be prepared before installation."
 ui_print "Nova AK3 candidate: static checks only; no prior boot validation."
 ui_print "Target: boot on the active slot. SSG available; stock scheduler remains default."

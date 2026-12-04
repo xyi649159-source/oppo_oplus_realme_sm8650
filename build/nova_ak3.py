@@ -220,6 +220,16 @@ def prepare():
     patch_base = ("https://raw.githubusercontent.com/" + PINS["feature_repo"]["repo"] +
                   "/" + PINS["feature_repo"]["sha"] + "/")
     apply_patch(patch_base + "zram_patch/001-lz4.patch", "lz4.patch", git_patch=True)
+    # New Oplus minmax.h also defines MIN/MAX. Keep the donor's own comparison
+    # semantics under local names, without suppressing macro diagnostics.
+    lz4hc = COMMON / "lib/lz4/lz4hc.c"
+    lz4hc_body = lz4hc.read_text()
+    for macro, comparison in (("MIN", "<"), ("MAX", ">")):
+        definition = f"#define {macro}(a, b) ((a) {comparison} (b) ? (a) : (b))"
+        if lz4hc_body.count(definition) != 1:
+            raise RuntimeError("Unexpected LZ4 HC macro definition: " + macro)
+        lz4hc_body = re.sub(r"\b" + macro + r"\b", "LZ4HC_" + macro, lz4hc_body)
+    lz4hc.write_text(lz4hc_body)
     apply_patch(patch_base + "zram_patch/002-zstd.patch", "zstd.patch")
     # Preserve the existing workflow's VINTF-facing IPv6 NAT compatibility.
     # The actual compiler configuration is retained in the receipt separately.
@@ -281,6 +291,9 @@ def compile_kernel():
     if failures:
         raise RuntimeError("Requested or stock-critical options were lost: " + json.dumps(failures))
     make("headers_install")
+    # Surface compression and Nova integration errors before compiling all
+    # unrelated stock drivers. Image reuses these same object files.
+    make("lib/lz4/lz4hc.o", "drivers/kernelsu/")
     make("Image")
     release = (COMMON / "out/include/config/kernel.release").read_text().strip()
     if release != RELEASE:
@@ -295,6 +308,25 @@ def compile_kernel():
 
 
 def package():
+    verified = {}
+    for name in ("config-verification.json", "abi-verification.json"):
+        report = json.loads((DIST / name).read_text())
+        if report.get("status") != "passed":
+            raise RuntimeError("Cannot package a candidate before this check passes: " + name)
+        verified[name] = report
+    library_versions = {}
+    for name, source, prefix in (
+            ("lz4", COMMON / "lib/lz4/lz4.h", "LZ4"),
+            ("zstd", COMMON / "include/linux/zstd_lib.h", "ZSTD")):
+        body = source.read_text()
+        library_versions[name] = ".".join(re.search(
+            rf"^#define {prefix}_VERSION_{part}\s+(\d+)", body, re.M)[1]
+            for part in ("MAJOR", "MINOR", "RELEASE"))
+        target = DIST / "source-review" / source.relative_to(COMMON)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    if library_versions != {"lz4": "1.10.0", "zstd": "1.5.7"}:
+        raise RuntimeError("Compression library versions differ from the request: " + str(library_versions))
     image = COMMON / "out/arch/arm64/boot/Image"
     kernelpatch = WORK / "KernelPatch"
     archive(PINS["kernelpatch"]["repo"], PINS["kernelpatch"]["sha"], kernelpatch)
@@ -331,6 +363,10 @@ def package():
                    nova_kpm_image_sha256=hashlib.sha256(patched.read_bytes()).hexdigest(),
                    kernelpatch_image_sha256=hashlib.sha256(kpimg.read_bytes()).hexdigest(),
                    kpm_bridge_constants=bridge_constants,
+                   library_versions=library_versions,
+                   actual_config_sha256=hashlib.sha256((DIST / "built.config").read_bytes()).hexdigest(),
+                   config_verification=verified["config-verification.json"]["status"],
+                   module_abi_verification=verified["abi-verification.json"],
                    installation_requires="Pristine init_boot and a separately approved LKM-to-built-in transition")
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
     shutil.copy2(receipt_path, ak3 / "build-receipt.json")
